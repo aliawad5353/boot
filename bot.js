@@ -1,4 +1,10 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    delay,
+    fetchLatestBaileysVersion
+} = require('@whiskeysockets/baileys');
 const express = require('express');
 const axios = require('axios');
 const QRCode = require('qrcode');
@@ -11,7 +17,7 @@ process.on('uncaughtException', (err) => {
     console.error('🛡️ [خطأ غير متوقع تم اعتراضه]:', err.message || err);
 });
 
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason) => {
     console.error('🛡️ [الوعد المرفوض تم اعتراضه]:', reason?.message || reason);
 });
 
@@ -68,7 +74,7 @@ const SHEET_ID = "14JF5utSJlgNbna31axEkC9fqZsCJMAMW1kU_JVgFSmg";
 const SHEET_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv`;
 
 const userSessions = {};
-const blockedUsers = {}; // كائن لحظر المشتري لمدة ساعة (3600000 ms)
+const blockedUsers = {}; // حظر المشتري لمدة ساعة (3600000 ms)
 
 function parseArabicInt(strVal) {
     if (!strVal) return null;
@@ -109,9 +115,9 @@ function parseCSV(csvText) {
     try {
         const lines = csvText.split(/\r?\n/).filter(line => line.trim() !== '');
         if (lines.length < 2) return [];
-        
+
         const headers = lines[0].split(',').map(h => h.replace(/^"|"$/g, '').trim());
-        
+
         return lines.slice(1).map(line => {
             const values = line.split(',').map(v => v.replace(/^"|"$/g, '').trim());
             const row = {};
@@ -128,7 +134,10 @@ function parseCSV(csvText) {
 
 async function loadProducts() {
     try {
-        const response = await axios.get(SHEET_URL, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 10000 });
+        const response = await axios.get(SHEET_URL, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            timeout: 10000
+        });
         return parseCSV(response.data);
     } catch (err) {
         console.error("❌ خطأ في جلب بيانات قوقل شيت:", err.message);
@@ -140,33 +149,40 @@ async function loadProducts() {
 async function startBot() {
     try {
         const { state, saveCreds } = await useMultiFileAuthState('auth_info');
-        
+        const { version } = await fetchLatestBaileysVersion();
+
         sock = makeWASocket({
+            version,
             logger: pino({ level: 'silent' }),
             auth: state,
+            browser: ['AbuHareraBot', 'Ubuntu', '22.04.4'],
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
-            keepAliveIntervalMs: 10000
+            keepAliveIntervalMs: 15000,
+            markOnlineOnConnect: false
         });
 
         sock.ev.on('creds.update', saveCreds);
 
         sock.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update;
-            
+
             if (qr) {
                 latestQR = qr;
                 isConnected = false;
+                console.log('📲 تم توليد الباركود! افتح الرابط في المتصفح لمسحه.');
             }
-            
+
             if (connection === 'close') {
                 isConnected = false;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-                console.log(`⚠️ تم إغلاق الاتصال (السبب: ${statusCode}). إعادة الاتصال: ${shouldReconnect}`);
-                
+                const retryDelay = statusCode === 405 ? 25000 : 5000;
+
+                console.log(`⚠️ تم إغلاق الاتصال (السبب: ${statusCode}). إعادة الاتصال بعد ${retryDelay / 1000} ثوانٍ: ${shouldReconnect}`);
+
                 if (shouldReconnect) {
-                    setTimeout(() => startBot(), 3000);
+                    setTimeout(() => startBot(), retryDelay);
                 }
             } else if (connection === 'open') {
                 isConnected = true;
@@ -177,13 +193,13 @@ async function startBot() {
 
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify') return;
-            
+
             for (const msg of messages) {
                 try {
                     if (!msg.message || msg.key.fromMe) continue;
-                    
+
                     const senderJid = msg.key.remoteJid;
-                    if (senderJid.endsWith('@g.us')) continue; // منع الرد في الجروبات
+                    if (!senderJid || senderJid.endsWith('@g.us')) continue;
 
                     const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
                     if (!text) continue;
@@ -196,11 +212,10 @@ async function startBot() {
         });
     } catch (err) {
         console.error("❌ خطأ في تشغيل startBot:", err.message);
-        setTimeout(() => startBot(), 5000);
+        setTimeout(() => startBot(), 15000);
     }
 }
 
-// نص مساعد لمتابعة التسوق
 function getContinueShoppingText(session) {
     const catName = session.currentCategoryName;
     return `👇 *هل تريد صنف آخر من [قسم ${catName}]؟* اكتب رقم الصنف.\n\n` +
@@ -208,7 +223,6 @@ function getContinueShoppingText(session) {
            `🧾 *لإنهاء الطلب وطباعة الفاتورة:* اكتب *(00)*.`;
 }
 
-// دالة إصدار الفاتورة المبدئية المجمعة بالصور
 async function sendBulkInvoice(sender, session) {
     try {
         const cart = session.cart || [];
@@ -219,7 +233,7 @@ async function sendBulkInvoice(sender, session) {
 
         session.step = "CONFIRM_INVOICE";
         let totalAll = 0;
-        
+
         await sock.sendMessage(sender, { text: "🧾 *جاري إصدار الفاتورة المبدئية المجمعة... يرجى الانتظار ثوانٍ* ⏳" });
         await delay(1000);
 
@@ -228,7 +242,7 @@ async function sendBulkInvoice(sender, session) {
             const item = entry.item;
             const qty = entry.qty;
             const imageUrl = item.image;
-            
+
             const priceDozen = cleanPrice(item.priceDozen || item.سعر_الدستة || 0);
             const dozensPerCarton = getDozens(item.name || item.اسم_الصنف || "");
             const cartonPrice = priceDozen * dozensPerCarton;
@@ -255,6 +269,176 @@ async function sendBulkInvoice(sender, session) {
                          `========================================\n\n` +
                          `✅ *للتأكيد النهائي وإرسال بيانات التحويل البنكي اكتب (1)*\n` +
                          `❌ *للإلغاء اكتب (0)*`;
+
+        await sock.sendMessage(sender, { text: finalMsg });
+    } catch (err) {
+        console.error("❌ خطأ أثناء إرسال الفاتورة:", err.message);
+        await sock.sendMessage(sender, { text: "عذراً، حدث خطأ أثناء تجهيز الفاتورة. اضغط (0) للبدء مجدداً." });
+    }
+}
+
+async function handleUserMessage(sender, textMsg) {
+    try {
+        if (blockedUsers[sender]) {
+            const timePassed = Date.now() - blockedUsers[sender];
+            const oneHour = 60 * 60 * 1000;
+
+            if (timePassed < oneHour) {
+                const remainingMinutes = Math.ceil((oneHour - timePassed) / (60 * 1000));
+                await sock.sendMessage(sender, {
+                    text: `🚫 *عذراً، حسابك مغلق مؤقتاً لمدة ساعة بسبب إلغاء الطلب.*\n\nيرجى المحاولة بعد: *${remainingMinutes} دقيقة*.`
+                });
+                return;
+            } else {
+                delete blockedUsers[sender];
+            }
+        }
+
+        const rawText = textMsg.trim();
+        const num = parseArabicInt(rawText);
+
+        let session = userSessions[sender] || { step: "WELCOME", cart: [], filtered: [] };
+        let currentStep = session.step || "WELCOME";
+
+        const products = await loadProducts();
+        const categoriesMap = { 1: "رجالي", 2: "نسائي", 3: "صبياني", 4: "اطفالي" };
+
+        if (rawText === "0" || rawText === "٠" || currentStep === "WELCOME") {
+            session = { step: "SELECT_CATEGORY", cart: session.cart || [], filtered: [] };
+            const welcomeText = `✨ *مرحبا بكم في شركة أبوحريرة* ✨\n` +
+                                `الوكيل الحصري لأحذية *لوفو (LUFO)* بالسودان 👟👠\n\n` +
+                                `⚠️ *تنبيه مهم جداً:*\n` +
+                                `- البيع بالجملة فقط (لا يوجد بيع بالحبة ولا بالدستة).\n` +
+                                `- الأصناف التي تظهر لك هي الأصناف المتوفرة فقط، لا تسأل عن صنف لا يظهر لك، وإذا توفر أي صنف آخر سندمجه مع الأصناف تلقائياً.\n` +
+                                `- 🚫 *سيتم حظرك تلقائياً إذا اخترت أصناف وتم استخراج الفاتورة ولم تسدد.*\n\n` +
+                                `📌 *اتبع الخطوات الآتية واختر القسم:* \n` +
+                                `1️⃣ رجالي\n` +
+                                `2️⃣ نسائي\n` +
+                                `3️⃣ صبياني\n` +
+                                `4️⃣ أطفالي`;
+            await sock.sendMessage(sender, { text: welcomeText });
+        } else if (currentStep === "SELECT_CATEGORY") {
+            if (num && num >= 1 && num <= 4) {
+                session.currentCategoryId = num;
+                session.currentCategoryName = categoriesMap[num];
+                const catName = session.currentCategoryName;
+
+                const filtered = products.filter(p => (p.category || "").includes(catName));
+                session.filtered = filtered;
+
+                if (filtered.length === 0) {
+                    await sock.sendMessage(sender, { text: `عذراً، لا توجد أصناف متوفرة حالياً في قسم (${catName}).\n\nاضغط (0) للرجوع للقائمة الرئيسية.` });
+                } else {
+                    session.step = "SELECT_ITEM";
+                    await sock.sendMessage(sender, { text: `📦 *أصناف قسم ${catName} - عدد (${filtered.length}) صنف*\nجاري عرض الصور والأسعار... ⏳` });
+
+                    for (let i = 0; i < filtered.length; i++) {
+                        const item = filtered[i];
+                        const code = item.code || "بدون كود";
+                        const imageUrl = item.image || "";
+
+                        const priceDozen = cleanPrice(item.priceDozen || item.سعر_الدستة || 0);
+                        const dozensPerCarton = getDozens(item.name || item.اسم_الصنف || "");
+                        const cartonPrice = priceDozen * dozensPerCarton;
+
+                        const captionText = `✅ *كرتونة أحذية لوفو ${dozensPerCarton} دستة*\n` +
+                                           `👟 *الصنف:* ${item.اسم_الصنف || 'حذاء لوفو'}\n` +
+                                           `🏷️ *الكود:* ${code}\n` +
+                                           `📦 *التعبئة:* ${dozensPerCarton} دستة (${dozensPerCarton * 12} حبة)\n` +
+                                           `💵 *سعر الكرتونة:* *${cartonPrice.toLocaleString('en-US')} جنيه*\n\n` +
+                                           `👉 *لاختيار هذا الصنف اكتب رقم: (${i + 1})*`;
+
+                        if (imageUrl && (imageUrl.startsWith('http://') || imageUrl.startsWith('https://'))) {
+                            await sock.sendMessage(sender, { image: { url: imageUrl }, caption: captionText });
+                            await delay(1200);
+                        } else {
+                            await sock.sendMessage(sender, { text: captionText });
+                        }
+                    }
+                    await sock.sendMessage(sender, { text: `👆 اكتب رقم الصنف للطلب (من 1 إلى ${filtered.length})\nأو اضغط (0) للرجوع للقائمة الرئيسية.` });
+                }
+            } else {
+                await sock.sendMessage(sender, { text: "⚠️ خيار غير صحيح! اختر رقم القسم من (1 إلى 4) أو اضغط (0) للرجوع." });
+            }
+        } else if (currentStep === "SELECT_ITEM") {
+            const filtered = session.filtered || [];
+
+            if (num && num >= 1 && num <= filtered.length) {
+                session.currentItem = filtered[num - 1];
+                session.step = "ENTER_QTY";
+                const itemCode = session.currentItem.code || "";
+                await sock.sendMessage(sender, { text: `🎯 *اخترت الصنف كود [${itemCode}]*\n\nكم كرتونة تريد من هذا الصنف؟ (أدخل الرقم فقط):` });
+            } else if (rawText === "0" || rawText === "٠") {
+                session = { step: "SELECT_CATEGORY", cart: session.cart || [], filtered: [] };
+                await sock.sendMessage(sender, { text: "📌 اختر القسم:\n1️⃣ رجالي\n2️⃣ نسائي\n3️⃣ صبياني\n4️⃣ أطفالي" });
+            } else {
+                await sock.sendMessage(sender, { text: `⚠️ رقم صنف غير صحيح! اختر رقم بين (1 و ${filtered.length}) أو اضغط (0) للرجوع.` });
+            }
+        } else if (currentStep === "ENTER_QTY") {
+            if (num && num > 0) {
+                session.cart.push({ item: session.currentItem, qty: num });
+                session.step = "CONTINUE_SHOPPING";
+
+                await sock.sendMessage(sender, { text: `✅ تمت إضافة (${num}) كرتونة من الكود [${session.currentItem.code}] بنجاح 🛒` });
+                await delay(500);
+
+                const nextStepText = getContinueShoppingText(session);
+                await sock.sendMessage(sender, { text: nextStepText });
+            } else {
+                await sock.sendMessage(sender, { text: "⚠️ أدخل عدد كراتين صحيح (مثال: 1 أو 2)." });
+            }
+        } else if (currentStep === "CONTINUE_SHOPPING") {
+            const filtered = session.filtered || [];
+
+            if (rawText === "00" || rawText === "٠٠") {
+                await sendBulkInvoice(sender, session);
+            } else if (rawText === "0" || rawText === "٠") {
+                session = { step: "SELECT_CATEGORY", cart: session.cart || [], filtered: [] };
+                await sock.sendMessage(sender, { text: "📌 اختر القسم:\n1️⃣ رجالي\n2️⃣ نسائي\n3️⃣ صبياني\n4️⃣ أطفالي" });
+            } else if (num && num >= 1 && num <= filtered.length) {
+                session.currentItem = filtered[num - 1];
+                session.step = "ENTER_QTY";
+                await sock.sendMessage(sender, { text: `🎯 *اخترت الصنف كود [${session.currentItem.code}]*\n\nكم كرتونة تريد من هذا الصنف؟ (أدخل الرقم فقط):` });
+            } else {
+                const nextStepText = getContinueShoppingText(session);
+                await sock.sendMessage(sender, { text: `⚠️ خيار غير صحيح.\n\n${nextStepText}` });
+            }
+        } else if (currentStep === "CONFIRM_INVOICE") {
+            if (rawText === "1" || rawText === "١") {
+                const bankText = "✅ *تم تأكيد طلبك بنجاح!*\n\n" +
+                                 "يرجى تحويل المبلغ إلى حسابنا البنكي:\n" +
+                                 "🏦 *بنك الخرطوم:* 2392448\n" +
+                                 "👤 *الاسم:* الشيخ السراج المأمون\n\n" +
+                                 "من فضلك بعد التحويل أرسل لنا فوراً هنا:\n" +
+                                 "1️⃣ صورة إشعار التحويل.\n" +
+                                 "2️⃣ الاسم الكامل.\n" +
+                                 "3️⃣ المدينة واسم شركة الترحيلات المطلوبة.\n\n" +
+                                 "شكراً لتعاملكم مع شركة أبوحريرة! ❤️";
+                await sock.sendMessage(sender, { text: bankText });
+                session = { step: "WELCOME", cart: [], filtered: [] };
+            } else if (rawText === "0" || rawText === "٠") {
+                blockedUsers[sender] = Date.now();
+                await sock.sendMessage(sender, {
+                    text: "❌ *تم إلغاء الفاتورة.*\n\n🚫 *بناءً على سياسة الشركة، تم إغلاق المحادثة معك لمدة ساعة واحدة.*"
+                });
+                delete userSessions[sender];
+                return;
+            } else {
+                await sock.sendMessage(sender, { text: "⚠️ خيار غير صحيح! اكتب (1) للتأكيد وإرسال الحساب، أو (0) للإلغاء." });
+            }
+        } else {
+            await sock.sendMessage(sender, { text: "يرجى كتابة رقم (0) للرجوع للقائمة الرئيسية." });
+            session = { step: "WELCOME", cart: [], filtered: [] };
+        }
+
+        userSessions[sender] = session;
+    } catch (err) {
+        console.error("❌ خطأ أثناء معالجة الرسالة للعميل:", err.message);
+    }
+}
+
+startBot();
+*للإلغاء اكتب (0)*`;
         
         await sock.sendMessage(sender, { text: finalMsg });
     } catch (err) {
